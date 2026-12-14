@@ -44,6 +44,7 @@ RUN node scripts/fetch-plugins.mjs
 #
 # Mount only for the build: revision changes don't invalidate plugin fetch,
 # and .git/config (potentially credentialed) never lands in an image layer.
+ARG NODE_OPTIONS
 RUN --mount=type=bind,source=.git,target=/.git pnpm build
 
 # A gzip -9 copy beside each script and stylesheet, which nginx serves as is
