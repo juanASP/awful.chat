@@ -230,9 +230,13 @@ export function initFiles(fileTransport: WebTorrentFileTransport): void {
       // device): the row's own copy, read only now that it is needed.
       const full = await getAttachment(encrypted.id);
       if (epoch === _fileEpoch && full?.data) await getFileTransport().seedStoredFile(full, full.data);
+      else traceFileLink("lookup-miss", infoHash, "", { why: "no-ciphertext-and-no-row-copy" });
       return null;
     }
-    if (!rows.length) return null;
+    if (!rows.length) {
+      traceFileLink("lookup-miss", infoHash, "", { why: "no-attachment-row" });
+      return null;
+    }
     const stored = (await getAttachmentsByInfoHash(infoHash)).find((attachment) => attachment.data);
     if (epoch !== _fileEpoch) return null;
     if (!stored?.data) return null;

@@ -50,7 +50,7 @@ type TorrentLike = {
     getBlob: (cb: (err: unknown, blob?: Blob) => void) => void;
   }>;
   on: (event: string, cb: (...args: unknown[]) => void) => void;
-  addPeer?: (peer: unknown) => void;
+  addPeer?: (peer: unknown) => unknown;
   destroy?: (opts?: unknown, cb?: (err?: Error) => void) => void;
 };
 
@@ -562,7 +562,10 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     if (file?.size !== expected && data?.byteLength === expected) {
       file = await writeCiphertext(infoHash, new Blob([data]), signal);
     }
-    if (!file || file.size !== expected) return false;
+    if (!file || file.size !== expected) {
+      traceFileLink("stored-seed-miss", infoHash, "", { have: file?.size ?? null, expected, rowCopy: data?.byteLength ?? null });
+      return false;
+    }
     signal.throwIfAborted();
     const pieces = new CiphertextChunkStore(ENCRYPTED_PIECE_LENGTH, file, () => readCiphertext(infoHash));
     await this.seedSingle(new File([file], opaqueFileName(descriptor), { type: "application/octet-stream" }), { descriptor, pieces });
@@ -1560,12 +1563,19 @@ export class WebTorrentFileTransport implements FileTransferTransport {
   ): Promise<void> {
     // Served to nobody - but this device may still fetch its own copy back
     // (a synced device, a restored backup), over links it dialled itself.
-    if (this.withheld.has(infoHash) && !this.wtLinkMeta.get(peer)?.initiator) {
+    const peerId = (peer as unknown as { id?: string }).id ?? "";
+    const meta = this.wtLinkMeta.get(peer);
+    const hangUp = (why: string, d?: Record<string, unknown>) => {
+      traceFileLink("hang-up", infoHash, peerId, { why, session: meta?.session, initiator: !!meta?.initiator, ...d });
       peer.destroy();
+    };
+    if (this.withheld.has(infoHash) && !meta?.initiator) {
+      hangUp("withheld");
       return;
     }
     const client = await this.client();
     let torrent = client.get(infoHash) as unknown as TorrentLike | null;
+    const hadTorrent = !!torrent;
     if (!torrent && this.localFileLookup) {
       // A protected file the lookup seeds itself, from its ciphertext
       // (seedStoredFile), and answers null; only a plain file comes back to
@@ -1581,10 +1591,12 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     // again instead of counting a useless one as connected.
     if ((peer as unknown as { destroyed?: boolean }).destroyed) return;
     if (!torrent?.addPeer) {
-      peer.destroy();
+      hangUp("no-torrent", { hadTorrent, known: this.knownFiles.has(infoHash), seedingHere: this.localSeedHashes.has(infoHash), publishing: this.publishing.has(infoHash) });
       return;
     }
-    torrent.addPeer(peer);
+    // webtorrent destroys a wire it will not take (a second one under the
+    // same peer id, a paused or destroyed torrent) and answers false.
+    if (torrent.addPeer(peer) === false) traceFileLink("hang-up", infoHash, peerId, { why: "torrent-refused-wire", session: meta?.session, peers: torrent.numPeers ?? 0 });
   }
 
   private createWTPeer(
