@@ -385,8 +385,8 @@ async function routeFileSignal(peerId: string, envelope: FileSignalEnvelope): Pr
   const room = await fileRoomForPeer(peerId, infoHash);
   guard();
   if (!room) {
-    // Dropped here, the other side waits out its whole connect deadline.
     traceFileLink("signal-out-dropped", infoHash, peerId, { kind: envelope.kind, why: "no-shared-room-for-file" });
+    getFileTransport().signalUndelivered(peerId, envelope);
     return;
   }
   const frame = encode({
@@ -400,6 +400,7 @@ async function routeFileSignal(peerId: string, envelope: FileSignalEnvelope): Pr
     if (allowed()) await _transport.sendDirectPiece(peerId, room, frame, allowed);
   } else if (!(await _transport.sendRoom(peerId, room, frame))) {
     traceFileLink("signal-out-unsent", infoHash, peerId, { kind: envelope.kind });
+    getFileTransport().signalUndelivered(peerId, envelope);
   }
 }
 
