@@ -133,6 +133,7 @@ import {
 import { LEGACY_NAME_AT, isChosenName, judgeRoomName, nameStamp, nextNameStamp } from "../room-name";
 import { adoptLegacyPredecessor } from "../room-security/legacy-move";
 import { WebTorrentFileTransport } from "./file/webtorrent";
+import { traceFileLink } from "./file/trace";
 import type { FileDescriptor, FileTransferSnapshot } from "./types";
 import { LibP2PTransport } from "./libp2p/transport";
 import { refreshTurnCredentials } from "./ice-server-list";
@@ -5006,7 +5007,10 @@ _transport.on("message", (peerId, data, room) => {
         // the link after the candidates, or after the next attempt's.
         const next = (_fileSignalQueue.get(peerId) ?? Promise.resolve())
           .then(async () => {
-            if (!(await fileRoomForPeer(peerId, signal.infoHash, room ?? null))) return;
+            if (!(await fileRoomForPeer(peerId, signal.infoHash, room ?? null))) {
+              traceFileLink("signal-in-refused", signal.infoHash, peerId, { why: "no-shared-room-for-file" });
+              return;
+            }
             _fileTransport.handleSignal(peerId, signal);
           })
           .catch(() => {});

@@ -31,6 +31,7 @@ import { untrack } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import type { FileTransferSnapshot, FileSignalEnvelope } from "./types";
 import type { WebTorrentFileTransport } from "./file/webtorrent";
+import { traceFileLink } from "./file/trace";
 import { ROOM_SECURITY_V2_RELEASED } from "$lib/room-security/invitation-release";
 import { isLegacyArchive } from "$lib/room-security/legacy-archive";
 import { safeBlobType } from "$lib/safe-mime";
@@ -379,7 +380,11 @@ async function routeFileSignal(peerId: string, envelope: FileSignalEnvelope): Pr
   const infoHash = envelope.kind === "file-seeder" ? envelope.file.infoHash : envelope.infoHash;
   const room = await fileRoomForPeer(peerId, infoHash);
   guard();
-  if (!room) return;
+  if (!room) {
+    // Dropped here, the other side waits out its whole connect deadline.
+    traceFileLink("signal-out-dropped", infoHash, peerId, { kind: envelope.kind, why: "no-shared-room-for-file" });
+    return;
+  }
   const frame = encode({
     type: "__file_signal", payload: envelope,
   } satisfies FileSignalWireMessage);
@@ -389,7 +394,9 @@ async function routeFileSignal(peerId: string, envelope: FileSignalEnvelope): Pr
     const epoch = _fileEpoch;
     const allowed = () => epoch === _fileEpoch && !withheldFiles.has(infoHash);
     if (allowed()) await _transport.sendDirectPiece(peerId, room, frame, allowed);
-  } else _transport.sendRoom(peerId, room, frame);
+  } else if (!(await _transport.sendRoom(peerId, room, frame))) {
+    traceFileLink("signal-out-unsent", infoHash, peerId, { kind: envelope.kind });
+  }
 }
 
 /** Incoming v2 requests must arrive on the file's authenticated room channel,
