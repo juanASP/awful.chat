@@ -19,6 +19,13 @@ import { stageEncryptedFile, stageDecryptedFile } from "../../room-security/file
 import { readCiphertext, writeCiphertext, removeCiphertext } from "./ciphertext-store";
 import { CiphertextChunkStore, OPFSChunkStore } from "./opfs-store";
 import { OPFSLease, STAGING_DIR } from "./opfs-lease";
+import { succeededPair } from "../ice-stats";
+import { traceFileLink } from "./trace";
+
+/** Whether a link built now would have a TURN server to fall back on. */
+function hasTurn(): boolean {
+  return getIceServers().some((s) => [s.urls].flat().some((u) => u.startsWith("turn")));
+}
 
 export type FilePreparationPhase = "encrypting" | "hashing" | "caching";
 export type FilePreparationProgress = (
@@ -175,6 +182,11 @@ function wtKey(infoHash: string, peerId: string): string {
   return `${infoHash}:${peerId}`;
 }
 
+function splitKey(key: string): [infoHash: string, peerId: string] {
+  const at = key.indexOf(":");
+  return [key.slice(0, at), key.slice(at + 1)];
+}
+
 function isValidInfoHash(h: string): boolean {
   return /^[a-f0-9]{40}$/i.test(h) || /^[a-z2-7]{32}$/i.test(h);
 }
@@ -309,6 +321,8 @@ export class WebTorrentFileTransport implements FileTransferTransport {
   private wtBackoff = new Map<string, number>();
   /** Consecutive dials that never connected, per pair. See WT_MAX_ATTEMPTS. */
   private wtAttempts = new Map<string, number>();
+  /** The last reason each wanted pair was left undialled; see notDialled. */
+  private wtNotDialled = new Map<string, string>();
   private wtReconcileTimer: ReturnType<typeof setInterval> | null = null;
   /** Last data/torrent activity on each live link, for WT_STALL_TIMEOUT_MS. */
   private wtLastActivity = new Map<string, number>();
@@ -603,6 +617,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     for (const [key, peer] of [...this.wtPeers]) {
       if (!peer.connected || now - (this.wtLastActivity.get(key) ?? 0) <= WT_STALL_TIMEOUT_MS) continue;
       const session = this.wtLinkMeta.get(peer)?.session;
+      traceFileLink("stalled", ...splitKey(key), { session });
       this.retireSession(key, session);
       this.wtPeers.delete(key);
       this.wtLastActivity.delete(key);
@@ -629,6 +644,25 @@ export class WebTorrentFileTransport implements FileTransferTransport {
           status: "failed",
           error: "Could not reach the sender",
         });
+        // The one failure that said nothing to the flight recorder: every
+        // other way a transfer fails already leaves a file.fail behind.
+        rec(
+          ev("file.fail", {
+            d: {
+              err: "unreachable",
+              fileRef: refs().fileRef(infoHash),
+              seeders: seeders.size,
+              turn: hasTurn(),
+            },
+          })
+        );
+        for (const peerId of seeders) {
+          traceFileLink("gave-up", infoHash, peerId, {
+            attempts: this.wtAttempts.get(wtKey(infoHash, peerId)) ?? 0,
+            online: this.connectedPeers.has(peerId),
+            turn: hasTurn(),
+          });
+        }
       }
     }
   }
@@ -641,8 +675,8 @@ export class WebTorrentFileTransport implements FileTransferTransport {
    */
   private dial(infoHash: string, peerId: string, now: number): boolean {
     if (peerId === this.selfId()) return false;
-    if (!this.connectedPeers.has(peerId)) return false;
     const key = wtKey(infoHash, peerId);
+    if (!this.connectedPeers.has(peerId)) return this.notDialled(key, "peer-offline");
     if (this.wtPeers.has(key)) return false;
     if (now < (this.wtNextTry.get(key) ?? 0)) return false;
     const attempts = this.wtAttempts.get(key) ?? 0;
@@ -651,7 +685,15 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     // Backoff is for a peer that will not answer. A pair held back by the
     // cap has not been tried at all, so it keeps its place at the front of
     // the queue instead of being pushed out to the next retry window.
-    if (!this.createWTPeer(infoHash, peerId, true)) return false;
+    if (!this.createWTPeer(infoHash, peerId, true)) return this.notDialled(key, "no-free-slot");
+    this.wtNotDialled.delete(key);
+    traceFileLink("dial", infoHash, peerId, {
+      attempt: attempts + 1,
+      of: WT_MAX_ATTEMPTS,
+      session: this.wtLinkMeta.get(this.wtPeers.get(key)!)?.session,
+      turn: hasTurn(),
+      ...this.linkCounts(peerId),
+    });
     const wait = Math.min(
       Math.max((this.wtBackoff.get(key) ?? 0) * 2, WT_RECONCILE_MS),
       WT_RETRY_MAX_MS
@@ -660,6 +702,23 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     this.wtNextTry.set(key, now + wait);
     this.wtAttempts.set(key, attempts + 1);
     return true;
+  }
+
+  /** Trace why a wanted pair got no link - once per reason, not once a tick. */
+  private notDialled(key: string, why: string): false {
+    if (this.wtNotDialled.get(key) !== why) {
+      this.wtNotDialled.set(key, why);
+      const [infoHash, peerId] = splitKey(key);
+      traceFileLink("not-dialled", infoHash, peerId, { why, ...this.linkCounts(peerId) });
+    }
+    return false;
+  }
+
+  /** The link table as the caps see it: ours, theirs, and this peer's share. */
+  private linkCounts(peerId: string): { dials: number; serves: number; withPeer: number } {
+    let withPeer = 0;
+    for (const key of this.wtPeers.keys()) if (key.endsWith(`:${peerId}`)) withPeer += 1;
+    return { dials: this.linkCount(true), serves: this.linkCount(false), withPeer };
   }
 
   /** Links we dialled for this file, whatever state they are in. */
@@ -697,6 +756,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     this.wtNextTry.delete(key);
     this.wtBackoff.delete(key);
     this.wtAttempts.delete(key);
+    this.wtNotDialled.delete(key);
   }
 
   async seedFiles(files: File[]): Promise<FileDescriptor[]> {
@@ -755,7 +815,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     const keys = new Set([
       ...this.wtNextTry.keys(), ...this.wtBackoff.keys(),
       ...this.wtAttempts.keys(), ...this.wtLastActivity.keys(),
-      ...this.wtRetired.keys(),
+      ...this.wtRetired.keys(), ...this.wtNotDialled.keys(),
     ]);
     for (const key of keys) {
       if (!key.startsWith(`${infoHash}:`)) continue;
@@ -1017,7 +1077,10 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     const session = readSession(envelope.session);
     // The tail of a link that is already over: an answer or candidates from
     // an attempt we replaced or gave up on.
-    if (session !== undefined && this.wtRetired.get(key)?.has(session)) return;
+    if (session !== undefined && this.wtRetired.get(key)?.has(session)) {
+      traceFileLink("signal-dropped", envelope.infoHash, fromPeerId, { why: "ended-session", session });
+      return;
+    }
 
     let peer = this.wtPeers.get(key);
     const meta = peer && this.wtLinkMeta.get(peer);
@@ -1025,9 +1088,13 @@ export class WebTorrentFileTransport implements FileTransferTransport {
       if (meta.initiator) {
         // Our own dial: only its own session belongs on it.
         if (session !== undefined && meta.session !== undefined && session !== meta.session) {
+          traceFileLink("signal-dropped", envelope.infoHash, fromPeerId, {
+            why: "not-our-dial", session, ours: meta.session, offer: isOffer(envelope.signal),
+          });
           return;
         }
         if (isBusy(envelope.signal)) {
+          traceFileLink("busy", envelope.infoHash, fromPeerId, { session });
           // They are serving all they can. Not a failed dial: the attempt is
           // handed back, and the pair waits a while before trying again.
           const attempts = this.wtAttempts.get(key) ?? 0;
@@ -1058,8 +1125,12 @@ export class WebTorrentFileTransport implements FileTransferTransport {
       // land on belongs to an attempt that is over, and a link built for it
       // sat on the pair for WT_CONNECT_TIMEOUT_MS - blocking the next dial,
       // which skips a pair that already has one.
-      if (!isOffer(envelope.signal)) return;
+      if (!isOffer(envelope.signal)) {
+        traceFileLink("signal-dropped", envelope.infoHash, fromPeerId, { why: "no-link", session });
+        return;
+      }
       if (!this.createWTPeer(envelope.infoHash, fromPeerId, false, session)) {
+        traceFileLink("answered-busy", envelope.infoHash, fromPeerId, { session, ...this.linkCounts(fromPeerId) });
         // Full. Say so, rather than leave them waiting out their deadline.
         this.emit("signal", fromPeerId, {
           kind: "file-wt-signal",
@@ -1070,6 +1141,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
         return;
       }
       peer = this.wtPeers.get(key);
+      traceFileLink("serve", envelope.infoHash, fromPeerId, { session, turn: hasTurn(), ...this.linkCounts(fromPeerId) });
     }
     peer?.signal(envelope.signal as never);
   }
@@ -1196,6 +1268,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     this.wtNextTry.clear();
     this.wtBackoff.clear();
     this.wtAttempts.clear();
+    this.wtNotDialled.clear();
     this.addingTorrents.clear();
     this.connectedPeers.clear();
 
@@ -1421,14 +1494,25 @@ export class WebTorrentFileTransport implements FileTransferTransport {
     // point is the case where none of them ever does.
     const connectDeadline = setTimeout(() => {
       if (this.wtPeers.get(key) !== peer) return;
+      traceFileLink("timeout", infoHash, peerId, { session, afterMs: WT_CONNECT_TIMEOUT_MS });
       this.retireSession(key, session);
       this.wtPeers.delete(key);
       peer.destroy();
     }, WT_CONNECT_TIMEOUT_MS);
 
     peer.on("data", () => this.wtLastActivity.set(key, Date.now()));
+    peer.on("iceStateChange", (ice: string, gathering: string) => {
+      traceFileLink("ice", infoHash, peerId, { session, ice, gathering });
+    });
     peer.on("connect", () => {
       clearTimeout(connectDeadline);
+      traceFileLink("connect", infoHash, peerId, { session, initiator });
+      // Which path carried it: direct, or through TURN. Types only.
+      (peer as { getStats?: (cb: (err: unknown, rows: unknown[]) => void) => void }).getStats?.(
+        (err, rows) => {
+          if (!err) traceFileLink("path", infoHash, peerId, { session, ...succeededPair(rows) });
+        }
+      );
       this.wtLastActivity.set(key, Date.now());
       this.forgetRetryState(key);
       void this.attachToTorrent(infoHash, peer).catch(() => {
@@ -1441,8 +1525,9 @@ export class WebTorrentFileTransport implements FileTransferTransport {
 
     // Whichever way a link ends, its session is over: a late answer or
     // candidate for it must not start a link of its own.
-    peer.on("error", () => {
+    peer.on("error", (err: Error & { code?: string }) => {
       clearTimeout(connectDeadline);
+      traceFileLink("error", infoHash, peerId, { session, code: err?.code, err: errText(err) });
       this.retireSession(key, session);
       if (this.wtPeers.get(key) === peer) this.wtPeers.delete(key);
       this.wtLastActivity.delete(key);
@@ -1451,6 +1536,7 @@ export class WebTorrentFileTransport implements FileTransferTransport {
 
     peer.on("close", () => {
       clearTimeout(connectDeadline);
+      traceFileLink("close", infoHash, peerId, { session, initiator });
       this.retireSession(key, session);
       if (this.wtPeers.get(key) === peer) this.wtPeers.delete(key);
       this.wtLastActivity.delete(key);

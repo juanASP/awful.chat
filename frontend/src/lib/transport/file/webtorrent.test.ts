@@ -227,7 +227,44 @@ describe("WebTorrentFileTransport", () => {
       expect(livePeers.length).toBe(6);
       expect(t.getTransfer(HASH)?.status).toBe("failed");
       expect(t.getTransfer(HASH)?.error).toBe("Could not reach the sender");
+      // Giving up is in the flight recorder, like every other failed transfer.
+      expect(recorded.filter((kind) => kind === "file.fail")).toHaveLength(1);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("traces each step of a link to the console, only for a browser that opted in", async () => {
+    vi.useFakeTimers();
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const steps = () => info.mock.calls.map(([line]) => String(line).split(" ")[2]);
+    const run = () => {
+      livePeers.length = 0;
+      const t = new WebTorrentFileTransport(() => "me");
+      t.onPeerConnect("alice-0123456789");
+      t.registerSeeder(file, "alice-0123456789");
+      t.ensureDownload(file);
+      for (let i = 0; i < 12; i++) {
+        vi.advanceTimersByTime(60_000);
+        (t as never as { reconcileWtPeers: () => void }).reconcileWtPeers();
+      }
+      expect(t.getTransfer(HASH)?.error).toBe("Could not reach the sender");
+    };
+    try {
+      run();
+      expect(info).not.toHaveBeenCalled();
+
+      vi.stubGlobal("localStorage", { getItem: (key: string) => (key === "awful:debug-files" ? "1" : null) });
+      run();
+      // Six dials, each ended by its deadline, then the give-up.
+      expect(steps().filter((step) => step === "dial")).toHaveLength(6);
+      expect(steps().filter((step) => step === "timeout")).toHaveLength(6);
+      expect(steps()).toContain("gave-up");
+      const [, dial] = info.mock.calls.find(([line]) => String(line).includes(" dial"))!;
+      expect(dial).toMatchObject({ file: HASH.slice(0, 8), peer: "23456789", attempt: 1, of: 6, turn: false });
+    } finally {
+      vi.unstubAllGlobals();
+      info.mockRestore();
       vi.useRealTimers();
     }
   });
